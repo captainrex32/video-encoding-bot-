@@ -1,0 +1,6 @@
+.git
+config.env
+.env
+*.session
+downloads/
+encoded/

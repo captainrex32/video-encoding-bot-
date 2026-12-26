@@ -1,6 +1,8 @@
-_pycache_/
+__pycache__/
 *.pyc
 config.env
 downloads/
 encoded/
 ffmpeg_custom.txt
+*.session
+*.session-journal

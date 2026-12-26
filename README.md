@@ -32,5 +32,8 @@ A Telegram bot that encodes videos using FFmpeg. Deploy it on Render to encode v
 MIT...
 
 ## Features
-- Custom Encoding
-- more soon..
+- Custom encoding and presets (/preset, /setcode, /getcode, /reset)
+- Job queue with /queue and /cancel
+- Download, encode and upload progress
+- Accepts videos sent as files
+- Only SUDO_USERS can encode

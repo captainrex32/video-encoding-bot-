@@ -1,82 +1,222 @@
-import os
+import asyncio
 import logging
-from pyrogram import Client, filters
-from pyrogram.types import Message
-from dotenv import load_dotenv
-from ffmpeg_utils import encode_video
+import os
+import shlex
+import shutil
+import tempfile
+import time
 
-# Load environment variables
+from dotenv import load_dotenv
+from pyrogram import Client, filters, idle
+from pyrogram.types import Message
+
+from ffmpeg_utils import DEFAULT_ARGS, PRESETS, encode_video, make_thumbnail, probe
+
+load_dotenv("config.env")
 load_dotenv()
 
-# Bot configuration
-API_ID = os.getenv("API_ID")
-API_HASH = os.getenv("API_HASH")
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-SUDO_USERS = [int(uid) for uid in os.getenv("SUDO_USERS", "").split()]
-DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "./downloads")
-ENCODE_DIR = os.getenv("ENCODE_DIR", "./encoded")
-
-# Ensure directories exist
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-os.makedirs(ENCODE_DIR, exist_ok=True)
-
-# Initialize bot
-app = Client("VideoEncoderBot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
-
-# Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Start command
-@app.on_message(filters.command("start") & filters.private)
+SUDO_USERS = [int(uid) for uid in os.getenv("SUDO_USERS", "").replace(",", " ").split()]
+WORK_DIR = os.getenv("DOWNLOAD_DIR", "./downloads")
+CODE_FILE = "ffmpeg_custom.txt"
+os.makedirs(WORK_DIR, exist_ok=True)
+
+app = Client(
+    "VideoEncoderBot",
+    api_id=os.getenv("API_ID"),
+    api_hash=os.getenv("API_HASH"),
+    bot_token=os.getenv("BOT_TOKEN"),
+)
+
+allowed = filters.private & filters.user(SUDO_USERS)
+queue = None          # created in main()
+current_task = None   # the job being processed, used by /cancel
+
+
+def get_args():
+    if os.path.exists(CODE_FILE):
+        with open(CODE_FILE) as f:
+            return f.read().strip() or DEFAULT_ARGS
+    return DEFAULT_ARGS
+
+
+def save_args(args):
+    with open(CODE_FILE, "w") as f:
+        f.write(args)
+
+
+def progress_reporter(status, label):
+    """Edit the status message at most every 5 s to avoid Telegram flood limits."""
+    last = 0.0
+
+    async def report(fraction):
+        nonlocal last
+        if time.monotonic() - last < 5:
+            return
+        last = time.monotonic()
+        filled = int(fraction * 10)
+        try:
+            await status.edit_text(f"{label}\n{'█' * filled}{'░' * (10 - filled)} {fraction:.0%}")
+        except Exception as e:
+            logger.debug("Progress update skipped: %s", e)
+
+    return report
+
+
+def transfer_reporter(status, label):
+    report = progress_reporter(status, label)
+
+    async def callback(done, total):
+        if total:
+            await report(done / total)
+
+    return callback
+
+
+@app.on_message(filters.command(["start", "help"]) & filters.private)
 async def start(client, message: Message):
-    await message.reply_text("Welcome to the Video Encoder Bot! Send a video to encode, or use /setcode to specify a custom FFmpeg command.")
+    await message.reply_text(
+        "Send a video (or a video file) to encode it.\n\n"
+        f"/preset {' | '.join(PRESETS)}\n"
+        "/setcode <ffmpeg options>\n/getcode\n/reset\n/cancel\n/queue"
+    )
 
-# Set custom FFmpeg code
-@app.on_message(filters.command("setcode") & filters.private & filters.user(SUDO_USERS))
+
+@app.on_message(filters.command("preset") & allowed)
+async def set_preset(client, message: Message):
+    name = message.command[1].lower() if len(message.command) > 1 else ""
+    if name not in PRESETS:
+        await message.reply_text(f"Choose one of: {', '.join(PRESETS)}")
+        return
+    save_args(PRESETS[name])
+    await message.reply_text(f"Preset set to {name}.")
+
+
+@app.on_message(filters.command("setcode") & allowed)
 async def set_code(client, message: Message):
-    if len(message.command) > 1:
-        custom_code = " ".join(message.command[1:])
-        with open("ffmpeg_custom.txt", "w") as f:
-            f.write(custom_code)
-        await message.reply_text(f"Custom FFmpeg code set: {custom_code}")
-    else:
-        await message.reply_text("Please provide an FFmpeg command. Example: /setcode -c:v libx264 -crf 23 -preset fast")
-
-# Handle video uploads
-@app.on_message(filters.video & filters.private)
-async def handle_video(client, message: Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply_text("Example: /setcode -c:v libx264 -crf 23 -preset fast")
+        return
     try:
-        # Download video
-        file_path = await message.download(file_name=os.path.join(DOWNLOAD_DIR, f"{message.video.file_id}.mp4"))
-        output_path = os.path.join(ENCODE_DIR, f"encoded_{message.video.file_id}.mp4")
+        shlex.split(parts[1])
+    except ValueError as e:
+        await message.reply_text(f"Couldn't read that: {e}")
+        return
+    save_args(parts[1])
+    await message.reply_text(f"FFmpeg options set: {parts[1]}")
 
-        # Get custom FFmpeg code or use default
-        ffmpeg_cmd = None
-        if os.path.exists("ffmpeg_custom.txt"):
-            with open("ffmpeg_custom.txt", "r") as f:
-                ffmpeg_cmd = f.read().strip()
 
-        # Encode video
-        await message.reply_text("Encoding your video, please wait...")
-        success, error = encode_video(file_path, output_path, ffmpeg_cmd)
+@app.on_message(filters.command("getcode") & allowed)
+async def get_code(client, message: Message):
+    await message.reply_text(get_args())
 
-        if success:
-            # Send encoded video
-            await client.send_video(
-                chat_id=message.chat.id,
-                video=output_path,
-                caption="Here is your encoded video!"
-            )
-            # Clean up
-            os.remove(file_path)
-            os.remove(output_path)
-        else:
-            await message.reply_text(f"Encoding failed: {error}")
-    except Exception as e:
-        logger.error(f"Error processing video: {e}")
-        await message.reply_text("An error occurred while processing your video.")
 
-# Run the bot
+@app.on_message(filters.command("reset") & allowed)
+async def reset(client, message: Message):
+    if os.path.exists(CODE_FILE):
+        os.remove(CODE_FILE)
+    await message.reply_text("Back to the default settings.")
+
+
+@app.on_message(filters.command("queue") & allowed)
+async def show_queue(client, message: Message):
+    await message.reply_text(f"Running: {int(current_task is not None)}, waiting: {queue.qsize()}")
+
+
+@app.on_message(filters.command("cancel") & allowed)
+async def cancel(client, message: Message):
+    if current_task and not current_task.done():
+        current_task.cancel()
+        await message.reply_text("Cancelling the current job.")
+    else:
+        await message.reply_text("Nothing is running.")
+
+
+@app.on_message((filters.video | filters.document) & allowed)
+async def handle_video(client, message: Message):
+    media = message.video or message.document
+    if message.document and not (media.mime_type or "").startswith("video/"):
+        return
+    status = await message.reply_text(f"Queued. Jobs ahead: {queue.qsize() + int(current_task is not None)}")
+    # Settings are captured now, so later /setcode doesn't change queued jobs
+    await queue.put((message, status, get_args()))
+
+
+async def process(client, message, status, args):
+    media = message.video or message.document
+    job_dir = tempfile.mkdtemp(dir=WORK_DIR)
+    try:
+        ext = os.path.splitext(media.file_name or "")[1] or ".mp4"
+        source = os.path.abspath(os.path.join(job_dir, "input" + ext))
+        output = os.path.abspath(os.path.join(job_dir, "output.mp4"))
+
+        if not await message.download(file_name=source, progress=transfer_reporter(status, "Downloading")):
+            await status.edit_text("Download failed.")
+            return
+
+        ok, error = await encode_video(source, output, args, progress_reporter(status, "Encoding"))
+        if not ok:
+            await status.edit_text(f"Encoding failed:\n{error[-3500:]}")
+            return
+
+        info = await probe(output)
+        thumb = await make_thumbnail(output, os.path.join(job_dir, "thumb.jpg"), info["duration"])
+        old, new = os.path.getsize(source), os.path.getsize(output)
+        await client.send_video(
+            message.chat.id,
+            output,
+            caption=f"{old / 1048576:.1f} MB → {new / 1048576:.1f} MB ({(new - old) / old:+.0%})",
+            duration=int(info["duration"]),
+            width=info["width"],
+            height=info["height"],
+            thumb=thumb,
+            supports_streaming=True,
+            progress=transfer_reporter(status, "Uploading"),
+        )
+        await status.delete()
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+async def worker(client):
+    """One job at a time: parallel encodes are slower and can run out of memory."""
+    global current_task
+    while True:
+        message, status, args = await queue.get()
+        current_task = asyncio.create_task(process(client, message, status, args))
+        try:
+            await current_task
+        except asyncio.CancelledError:
+            await status.edit_text("Cancelled.")
+        except Exception:
+            logger.exception("Job failed")
+            await status.edit_text("An error occurred while processing your video.")
+        finally:
+            current_task = None
+            queue.task_done()
+
+
+async def health(reader, writer):
+    await reader.read(1024)
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    await writer.drain()
+    writer.close()
+
+
+async def main():
+    global queue
+    queue = asyncio.Queue()
+    # Render web services must listen on $PORT
+    if os.getenv("PORT"):
+        await asyncio.start_server(health, "0.0.0.0", int(os.getenv("PORT")))
+    async with app:
+        task = asyncio.create_task(worker(app))
+        await idle()
+        task.cancel()
+
+
 if __name__ == "__main__":
-    app.run()
+    app.run(main())
